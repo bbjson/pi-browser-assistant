@@ -50,6 +50,14 @@
   const DEFAULT_CONFIG = { bridgeUrl: 'ws://127.0.0.1:8787/ws', cwd: '' };
   let config = { ...DEFAULT_CONFIG };
   let browserBootId = '';
+  const TAB_SESSIONS_KEY = 'tabSessions';
+  let tabSessions = {};          // tabId -> { url, gen, key }
+  let panelWindowId = null;
+  let activeSessionKey = '';
+  let activeTabId = null;
+  let suppressTabWatchUntil = 0;
+  let tabWatchTimer = null;
+  let reconcileTimer = null;
 
   let ws = null;
   let connected = false;
@@ -166,6 +174,162 @@
     connTextEl.textContent = text;
   }
 
+  // -------------------------------------------------------------------------
+  // 会话维度：每个标签页一个会话；同一标签页网址变化 -> 新会话
+  // -------------------------------------------------------------------------
+  function newSessionKey(tabId, gen) {
+    return `${browserBootId}-t${tabId}-g${gen}`;
+  }
+
+  async function loadTabSessions() {
+    try {
+      const stored = await chrome.storage.session.get(TAB_SESSIONS_KEY);
+      tabSessions = (stored && stored[TAB_SESSIONS_KEY]) || {};
+    } catch {
+      tabSessions = {};
+    }
+  }
+
+  async function saveTabSessions() {
+    try { await chrome.storage.session.set({ [TAB_SESSIONS_KEY]: tabSessions }); } catch {}
+  }
+
+  async function getActiveTabForPanel() {
+    try {
+      if (panelWindowId != null) {
+        const [t] = await chrome.tabs.query({ active: true, windowId: panelWindowId });
+        if (t) return t;
+      }
+    } catch {}
+    try {
+      const [t] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      return t || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveSessionForActiveTab() {
+    const tab = await getActiveTabForPanel();
+    if (!tab || tab.id == null) return null;
+    const url = tab.url || tab.pendingUrl || '';
+    let rec = tabSessions[tab.id];
+    if (!rec || !rec.key) {
+      rec = { url, gen: 1, key: newSessionKey(tab.id, 1) };
+      tabSessions[tab.id] = rec;
+      await saveTabSessions();
+    } else if (rec.url !== url) {
+      rec.url = url;
+      rec.gen = (Number(rec.gen) || 1) + 1;
+      rec.key = newSessionKey(tab.id, rec.gen);
+      await saveTabSessions();
+    }
+    activeTabId = tab.id;
+    return rec;
+  }
+
+  function resetSessionUI() {
+    entries = [];
+    toolResults.clear();
+    toolExec.clear();
+    openKeys.clear();
+    sessionName = '';
+    isStreaming = false;
+    statusText = '';
+    queueText = '';
+    historyLoaded = false;
+    buffering = false;
+    bufferedEvents = [];
+    initPromise = null;
+    updateAll();
+  }
+
+  async function switchSessionTo(key) {
+    if (!key || key === activeSessionKey) return;
+    // 旧会话如果还在跑，先尝试中止，避免切走后后台继续操作浏览器
+    if (ws && connected && isStreaming) {
+      try {
+        await Promise.race([sendCommand('abort', {}, 5000).catch(() => {}), sleep(1200)]);
+      } catch {}
+    }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws) {
+      try { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); } catch {}
+      ws = null;
+    }
+    connected = false;
+    connecting = false;
+    for (const [, p] of pendingCmds) {
+      clearTimeout(p.timer);
+      p.reject(new Error('切换会话'));
+    }
+    pendingCmds.clear();
+    bridgeInfo = null;
+    activeSessionKey = key;
+    resetSessionUI();
+    setConnState('connecting', '切换标签页会话…');
+    connect();
+  }
+
+  async function handleTabEvent(reason) {
+    if (Date.now() < suppressTabWatchUntil) return;
+    let rec;
+    try { rec = await resolveSessionForActiveTab(); } catch { return; }
+    if (!rec) return;
+    if (rec.key !== activeSessionKey) {
+      await switchSessionTo(rec.key);
+    }
+  }
+
+  function scheduleTabCheck(reason, delay) {
+    if (tabWatchTimer) clearTimeout(tabWatchTimer);
+    tabWatchTimer = setTimeout(() => {
+      tabWatchTimer = null;
+      handleTabEvent(reason);
+    }, delay);
+  }
+
+  function reconcileActiveTabWithCurrentSession() {
+    if (!activeSessionKey) return;
+    getActiveTabForPanel().then(async (tab) => {
+      if (!tab || tab.id == null) return;
+      const url = tab.url || tab.pendingUrl || '';
+      const rec = tabSessions[tab.id];
+      if (!rec || !rec.key) {
+        // pi 新开的标签页归属当前会话，后续回到这个标签页时继续当前会话
+        tabSessions[tab.id] = { url, gen: 1, key: activeSessionKey };
+        activeTabId = tab.id;
+        await saveTabSessions();
+      } else if (rec.key === activeSessionKey && rec.url !== url) {
+        // pi 自己让标签页跳转了：保持当前会话，不算用户网址变化
+        rec.url = url;
+        activeTabId = tab.id;
+        await saveTabSessions();
+      }
+    }).catch(() => {});
+  }
+
+  function setupTabWatchers() {
+    try {
+      chrome.tabs.onActivated.addListener((info) => {
+        if (panelWindowId != null && info.windowId !== panelWindowId) return;
+        scheduleTabCheck('activated', 180);
+      });
+      chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+        if (!changeInfo.url) return;
+        const tab = await getActiveTabForPanel().catch(() => null);
+        if (!tab || tab.id !== tabId) return;
+        scheduleTabCheck('url-changed', 700);
+      });
+      chrome.tabs.onRemoved.addListener((tabId) => {
+        if (tabSessions[tabId]) {
+          delete tabSessions[tabId];
+          saveTabSessions();
+        }
+      });
+    } catch {}
+  }
+
   function connect() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (ws) {
@@ -179,6 +343,8 @@
     }
     if (config.cwd.trim()) base.searchParams.set('cwd', config.cwd.trim());
     if (browserBootId) base.searchParams.set('boot', browserBootId);
+    if (activeSessionKey) base.searchParams.set('session', activeSessionKey);
+    if (activeTabId != null) base.searchParams.set('tab', String(activeTabId));
 
     connecting = true;
     connected = false;
@@ -208,7 +374,7 @@
       bufferedEvents = [];
       isStreaming = false;
       updateAll();
-      sendRaw({ type: 'client_hello', version: '0.2.2', features: ['browser'] });
+      sendRaw({ type: 'client_hello', version: '0.3.0', features: ['browser'] });
       initPromise = initSession();
     };
 
@@ -1711,11 +1877,21 @@
   }
 
   async function handleBrowserRequest(req) {
+    // pi 自己操作浏览器（打开/跳转/点击/切标签）时不要触发会话切换
+    suppressTabWatchUntil = Math.max(suppressTabWatchUntil, Date.now() + 3000);
     try {
       const result = await browserAction(req.action, req.params);
+      reconcileActiveTabWithCurrentSession();
+      if (reconcileTimer) clearTimeout(reconcileTimer);
+      reconcileTimer = setTimeout(() => {
+        reconcileTimer = null;
+        reconcileActiveTabWithCurrentSession();
+      }, 1200);
       sendRaw({ type: 'browser_response', id: req.id, ok: true, result });
     } catch (err) {
       sendRaw({ type: 'browser_response', id: req.id, ok: false, error: String(err?.message || err) });
+    } finally {
+      suppressTabWatchUntil = Math.max(suppressTabWatchUntil, Date.now() + 800);
     }
   }
 
@@ -1739,6 +1915,16 @@
   (async function start() {
     await loadConfig();
     browserBootId = await getBrowserBootId();
+    try {
+      const win = await chrome.windows.getCurrent();
+      panelWindowId = win && win.id != null ? win.id : null;
+    } catch { panelWindowId = null; }
+    await loadTabSessions();
+    try {
+      const rec = await resolveSessionForActiveTab();
+      if (rec) activeSessionKey = rec.key;
+    } catch {}
+    setupTabWatchers();
     renderChips();
     updateAll();
     await pollPendingPrompt();

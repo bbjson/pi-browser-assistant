@@ -20,7 +20,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.2';
+const VERSION = '0.3.0';
 
 function parseArgs(argv) {
   const out = {};
@@ -255,9 +255,9 @@ function stripParentSessionEnv(env) {
   return out;
 }
 
-function createSlot(cwd, bootKey, sessionId) {
-  // 每个浏览器启动（bootKey）对应一个独立的 pi 会话：
-  // 新开浏览器 -> 新 bootKey -> 新 session；同一浏览器内关/开侧边栏或 bridge 重启 -> 同一 session-id 续上
+function createSlot(cwd, bootKey, tabKey, sessionKey, sessionId) {
+  // 会话维度：浏览器启动(bootKey) + 标签页(tabKey) + 该标签页的网址代次(sessionKey)。
+  // 每个标签页一个会话；同一标签页网址变化 -> 新 sessionKey -> 新会话。
   const piArgs = ['--mode', 'rpc', '--session-id', sessionId];
   if (fs.existsSync(PI_EXTENSION_PATH)) piArgs.push('-e', PI_EXTENSION_PATH);
 
@@ -268,9 +268,11 @@ function createSlot(cwd, bootKey, sessionId) {
   });
 
   const slot = {
-    key: `${cwd}\0${bootKey}`,
+    key: `${cwd}\0${sessionKey}`,
     cwd,
     bootKey,
+    tabKey,
+    sessionKey,
     sessionId,
     proc,
     piArgs,
@@ -346,7 +348,7 @@ function stopSlot(slot, reason) {
   setTimeout(() => { try { if (proc.exitCode === null) proc.kill('SIGKILL'); } catch {} }, 5000).unref();
 }
 
-function getSlot(cwd, bootKey) {
+function getSlot(cwd, bootKey, tabKey, sessionKey) {
   const resolved = path.resolve(cwd || DEFAULT_CWD);
   let st;
   try {
@@ -356,19 +358,24 @@ function getSlot(cwd, bootKey) {
   }
   if (!st.isDirectory()) throw new Error(`工作目录不是目录: ${resolved}`);
 
-  const key = `${resolved}\0${bootKey}`;
-  const sessionId = `pi-browser-${bootKey}`;
+  const key = `${resolved}\0${sessionKey}`;
+  const sessionId = `pi-browser-${sessionKey}`;
   let slot = slots.get(key);
   if (slot && slot.exited) {
     slots.delete(key);
     slot = null;
   }
   if (!slot) {
-    // 同一工作目录下，其它 bootKey 的进程来自上一次浏览器启动，直接停掉
+    // 同一工作目录下：
+    // 1) 其它 bootKey 的进程来自上一次浏览器启动 -> 停掉
+    // 2) 同一 bootKey + 同一标签页但旧 sessionKey -> 该标签页网址变了，旧会话停掉
+    // 不同标签页的会话各自保留（空闲 30 分钟后再回收）
     for (const [k, old] of [...slots.entries()]) {
-      if (k !== key && old.cwd === resolved) stopSlot(old, `new browser boot ${bootKey}`);
+      if (k === key || old.cwd !== resolved) continue;
+      if (old.bootKey !== bootKey) stopSlot(old, `new browser boot ${bootKey}`);
+      else if (old.tabKey === tabKey && old.sessionKey !== sessionKey) stopSlot(old, `tab ${tabKey} navigated -> ${sessionKey}`);
     }
-    slot = createSlot(resolved, bootKey, sessionId);
+    slot = createSlot(resolved, bootKey, tabKey, sessionKey, sessionId);
     slots.set(key, slot);
   }
   return slot;
@@ -491,6 +498,7 @@ const server = http.createServer((req, res) => {
         pid: s.proc.pid,
         sessionId: s.sessionId,
         boot: s.bootKey,
+        tab: s.tabKey,
         clients: s.clients.size,
         exited: s.exited,
       })),
@@ -543,9 +551,13 @@ server.on('upgrade', (req, socket) => {
   const requestedCwd = url.searchParams.get('cwd') || '';
   const rawBoot = url.searchParams.get('boot') || '';
   const bootKey = rawBoot.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || ('adhoc-' + crypto.randomBytes(6).toString('hex'));
+  const rawSession = url.searchParams.get('session') || '';
+  const sessionKey = rawSession.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 56) || bootKey;
+  const rawTab = url.searchParams.get('tab') || '';
+  const tabKey = rawTab ? `${bootKey}-t${rawTab.replace(/[^0-9]/g, '').slice(0, 16)}` : bootKey;
   let slot;
   try {
-    slot = getSlot(requestedCwd || DEFAULT_CWD, bootKey);
+    slot = getSlot(requestedCwd || DEFAULT_CWD, bootKey, tabKey, sessionKey);
   } catch (err) {
     socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     socket.destroy();
@@ -574,6 +586,7 @@ server.on('upgrade', (req, socket) => {
     version: VERSION,
     cwd: slot.cwd,
     sessionId: slot.sessionId,
+    tabKey: slot.tabKey,
     pid: slot.proc.pid,
     bridgePid: process.pid,
   }));

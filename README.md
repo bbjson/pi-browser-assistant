@@ -26,7 +26,7 @@
 - **会话控制**：新建会话、停止当前运行（Esc / ■）、点击模型名切换模型（cycle_model）、显示 token 用量、自动重连。
 - **浏览器接管（pi 控制 Chromium）**：pi 可以直接调用工具操作真实浏览器（见下文「浏览器接管」）。
 - **扩展 UI 协议**：支持 pi 扩展发出的 `confirm` / `select` / `input` 对话框和 `notify` 通知。
-- **会话规则**：**每次启动浏览器都是全新的 pi 会话**。扩展在 `chrome.storage.session` 里存一个浏览器启动级 `bootId`（浏览器退出即清空），bridge 用 `--session-id pi-browser-<bootId>` 启动 pi：同一浏览器会话内关掉/重开侧边栏、甚至重启 bridge，都会续上当前会话；新开浏览器 → 新 bootId → 全新 session（旧会话文件仍留在 `~/.pi/agent/sessions/` 里，但不会自动加载）。侧边栏关闭后 pi 进程默认保留 30 分钟再回收。
+- **会话规则**：**每个标签页各自一个会话；同一标签页的网址一变就换新会话；每次启动浏览器所有会话都重新开始**。扩展在 `chrome.storage.session` 里记录 `browserBootId` 和每个标签页的 `{url, gen, key}`：连接 bridge 时带上 `boot` / `session` / `tab` 参数，bridge 用 `--session-id pi-browser-<key>` 启动 pi。切回之前开过的标签页会恢复那个标签页的会话（同一浏览器会话内）；pi 自己用 browser_* 工具打开/跳转标签页不会误触发新会话。旧会话文件留在 `~/.pi/agent/sessions/` 但不会自动加载。
 
 ## 目录结构
 
@@ -146,7 +146,7 @@ bridge 启动 pi 时会自动用 `-e bridge/pi-browser-extension.ts` 加载一�
 | 想立即停止当前运行 | 点标题栏的 ■ 按钮，或按 Esc（焦点不在输入框时全局 Esc 也生效；会先显示「正在停止…」） |
 | 提示无法启动 pi | 在终端 `which pi`；或 `./bridge/start.sh --pi /path/to/pi` |
 | 网页正文抓不到 | 确认扩展有权限访问该页面（`chrome://`、`chrome-extension://`、扩展商店等受限页面浏览器禁止注入）；`file://` 页面需在扩展详情里额外打开「允许访问文件网址」 |
-| 侧边栏关掉后重开没有历史 | 等 1~2 秒，侧边栏会发 `get_messages` 恢复（同一浏览器会话内）；如果重启过浏览器则按设计是全新会话，不会恢复上一次的内容 |
+| 侧边栏关掉后重开没有历史 | 等 1~2 秒，侧边栏会发 `get_messages` 恢复该标签页的会话（同一浏览器会话内）；如果重启过浏览器或换了标签页/网址，按设计是另一个会话，不会恢复上一次的内容 |
 | 想保留某次浏览器会话 | 在侧边栏里把需要的内容复制/导出；会话文件在 `~/.pi/agent/sessions/--<cwd>--/` 下，可用 `pi --session <文件或ID>` 手动打开 |
 | pi 进程异常退出 | 侧边栏会 toast 显示退出码与最后几行 stderr；修好后重新连接即可（自动重连） |
 
