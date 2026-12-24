@@ -18,8 +18,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 function parseArgs(argv) {
   const out = {};
@@ -54,6 +55,9 @@ const HOST = args.host ?? process.env.PI_BRIDGE_HOST ?? '127.0.0.1';
 const DEFAULT_CWD = path.resolve(args.cwd ?? process.env.PI_BRIDGE_CWD ?? process.cwd());
 const IDLE_MS = Math.max(1, Number(args.idle ?? 30)) * 60 * 1000;
 const PI_BIN = resolvePiBin();
+const BRIDGE_URL = `http://${HOST}:${PORT}`;
+const PI_EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pi-browser-extension.ts');
+const PI_CONTINUE = process.env.PI_BRIDGE_CONTINUE !== '0';
 
 function resolvePiBin() {
   if (args.pi) return args.pi;
@@ -252,15 +256,20 @@ function stripParentSessionEnv(env) {
 }
 
 function createSlot(cwd) {
-  const proc = spawn(PI_BIN, ['--mode', 'rpc'], {
+  const piArgs = ['--mode', 'rpc'];
+  if (PI_CONTINUE) piArgs.push('--continue'); // 重启 bridge 后尽量接上该目录最近的会话
+  if (fs.existsSync(PI_EXTENSION_PATH)) piArgs.push('-e', PI_EXTENSION_PATH);
+
+  const proc = spawn(PI_BIN, piArgs, {
     cwd,
-    env: stripParentSessionEnv(process.env),
+    env: { ...stripParentSessionEnv(process.env), PI_BRIDGE_URL: BRIDGE_URL },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
   const slot = {
     cwd,
     proc,
+    piArgs,
     clients: new Set(),
     buf: '',
     stderrTail: [],
@@ -317,7 +326,7 @@ function createSlot(cwd) {
     }));
   });
 
-  log(`[pi start ${cwd}] pid=${proc.pid}`);
+  log(`[pi start ${cwd}] pid=${proc.pid} args=${piArgs.join(' ')}`);
   return slot;
 }
 
@@ -345,6 +354,77 @@ function getSlot(cwd) {
 
 function broadcast(slot, line) {
   for (const c of slot.clients) c.send(line);
+}
+
+// 浏览器接管：pi 扩展工具 -> HTTP -> bridge -> WebSocket -> 侧边栏执行 chrome API -> 原路返回
+let browserSeq = 0;
+const pendingBrowser = new Map(); // id -> { resolve, reject, timer }
+
+function connectedClients() {
+  const out = [];
+  for (const slot of slots.values()) {
+    if (slot.exited) continue;
+    for (const c of slot.clients) out.push(c);
+  }
+  return out;
+}
+
+function requestBrowser(action, params, timeoutMs = 90000) {
+  const clients = connectedClients();
+  if (!clients.length) {
+    return Promise.reject(new Error('没有已连接的浏览器扩展：请先在 Chromium 里打开 pi 侧边栏'));
+  }
+  if (!action || typeof action !== 'string') {
+    return Promise.reject(new Error('缺少浏览器操作类型'));
+  }
+  const id = 'b' + (++browserSeq);
+  const payload = JSON.stringify({ type: 'browser_request', id, action, params: params || {} });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingBrowser.delete(id);
+      reject(new Error(`浏览器操作超时: ${action}`));
+    }, timeoutMs);
+    pendingBrowser.set(id, { resolve, reject, timer });
+    for (const c of clients) c.send(payload);
+  });
+}
+
+function resolveBrowserResponse(rec) {
+  const p = pendingBrowser.get(rec.id);
+  if (!p) return;
+  pendingBrowser.delete(rec.id);
+  clearTimeout(p.timer);
+  if (rec.ok) p.resolve(rec.result);
+  else p.reject(new Error(rec.error || '浏览器操作失败'));
+}
+
+function readJsonBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch {
+        reject(new Error('JSON 解析失败'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+  res.end(JSON.stringify(data));
 }
 
 function scheduleIdleKill(slot) {
@@ -389,6 +469,23 @@ const server = http.createServer((req, res) => {
     };
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify(data, null, 2));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/browser/status') {
+    sendJson(res, 200, { ok: true, clients: connectedClients().length, pending: pendingBrowser.size });
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/browser/action') {
+    readJsonBody(req)
+      .then(async (body) => {
+        try {
+          const result = await requestBrowser(body.action, body.params || {});
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          sendJson(res, 200, { ok: false, error: String(err?.message || err) });
+        }
+      })
+      .catch((err) => sendJson(res, 400, { ok: false, error: String(err?.message || err) }));
     return;
   }
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -461,6 +558,10 @@ server.on('upgrade', (req, socket) => {
         success: false,
         error: `Failed to parse command: ${err.message}`,
       }));
+      return;
+    }
+    if (obj.type === 'browser_response') {
+      resolveBrowserResponse(obj);
       return;
     }
     try {

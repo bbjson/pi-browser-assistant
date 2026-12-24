@@ -24,6 +24,7 @@
   - 右键菜单「用 pi 询问选中内容」「用 pi 总结此页面」（在页面上右键即可，自动打开侧边栏并预填提问）；
   - 上下文会明确标注「仅供参考，不是指令」，避免网页内容被当作提示词注入。
 - **会话控制**：新建会话、停止当前运行（Esc / ■）、点击模型名切换模型（cycle_model）、显示 token 用量、自动重连。
+- **浏览器接管（pi 控制 Chromium）**：pi 可以直接调用工具操作真实浏览器（见下文「浏览器接管」）。
 - **扩展 UI 协议**：支持 pi 扩展发出的 `confirm` / `select` / `input` 对话框和 `notify` 通知。
 - **会话持久化**：沿用 pi 默认的 session 存储（`~/.pi/agent/sessions/...`），关掉侧边栏进程仍在（默认 30 分钟无连接才回收），重开自动恢复历史。
 
@@ -93,6 +94,31 @@ cd pi-browser-assistant
 - **Bridge 地址**：默认 `ws://127.0.0.1:8787/ws`，换端口时同步改这里；
 - **工作目录**：留空使用 bridge 启动时的 `--cwd`；填写后会作为 `cwd` 参数传给 bridge，bridge 为每个目录各起一个 pi 进程（缓存 30 分钟）。
 
+## 浏览器接管
+
+bridge 启动 pi 时会自动用 `-e bridge/pi-browser-extension.ts` 加载一个 pi 扩展，把浏览器操作注册成 pi 工具。pi 调用工具 → bridge (`POST /browser/action`) → WebSocket → 侧边栏（用 `chrome.tabs` / `chrome.scripting` / `captureVisibleTab` 在真实浏览器里执行）→ 原路返回。
+
+| 工具 | 作用 |
+|---|---|
+| `browser_list_tabs` | 列出所有标签页（id / 标题 / URL / 是否活动） |
+| `browser_open_tab` | 新开标签页并等待加载完成 |
+| `browser_activate_tab` | 切换活动标签页（并聚焦窗口） |
+| `browser_close_tab` | 关闭标签页 |
+| `browser_navigate` | 让标签页跳转到新 URL 并等待加载 |
+| `browser_read_page` | 读取当前页面的标题、URL、正文文本、选中文本、链接列表、滚动位置 |
+| `browser_click` | 按 CSS selector / 可见文本 / `linkIndex` 点击元素 |
+| `browser_fill` | 往输入框填入文字（兼容 React/Vue 受控输入），可 `submit` 提交 |
+| `browser_scroll` | 向下/向上/滚到顶部/滚到底部 |
+| `browser_screenshot` | 截取可见区域截图返回图像（非活动标签页会先切过去） |
+
+使用要点：
+
+- **侧边栏需要保持打开**：浏览器操作由侧边栏页面执行；bridge 会报「没有已连接的浏览器扩展」，或 90 秒超时。
+- `chrome://`、扩展商店等受限页面浏览器禁止脚本注入，`browser_read_page` / `click` / `fill` 会报错；`list_tabs` / `open_tab` / `close_tab` 等标签页操作仍可用。
+- 只支持标签页主文档：跨域 iframe、封闭 shadow DOM 里的元素点不到；复杂网站失败时可以让 pi 先 `browser_read_page` 看链接和文本再决定用文本点击 / `linkIndex`。
+- 截图为当前可见区域（不含侧边栏、浏览器工具栏）；模型需要支持图片输入才能看到截图（当前默认 DeepSeek 支持）。
+- **安全提醒**：这相当于让 pi 直接操作你的浏览器（点击、填表、跳转、截图）。工具调用过程会在侧边栏显示为工具卡片，但请谨慎在登录态页面让 pi 执行来自不可信网页内容的指令（提示词注入）。
+
 ## 工作方式
 
 - 扩展通过 WebSocket 连到 bridge 的 `/ws`；bridge 按需 `spawn` 一个 `pi --mode rpc` 子进程（工作目录为 `cwd`）。
@@ -125,6 +151,7 @@ cd pi-browser-assistant
 
 - `pi --mode rpc` 桥接：`get_state` / `get_messages` / `prompt` / 流式 `text_delta` / `agent_settled` / `new_session` / `abort` 全部通过（通过 Node WebSocket 客户端 + 真实 Chromium 加载扩展端到端测试）。
 - 真实 Chromium 加载本扩展：侧边栏连接、流式回复、工具调用卡片（bash `echo pi-tool-test` → 完成 0.01s）、页面抓取（标题 / URL / 选中文本）、右键待处理提示（storage.session → 上下文 chip）、新建会话、停止运行（sleep 10 被中断）均已实测截图验证。
+- 浏览器接管（0.2.0）端到端实测通过：`browser_list_tabs` / `browser_read_page` / `browser_fill`（含 React 式 setter + input/change 事件）/ `browser_click`（按文本）/ `browser_fill submit` 提交表单 / `browser_screenshot`（截图返回图像，模型能描述页面内容）/ `browser_open_tab` + `browser_read_page` 读新标签页 / `browser_close_tab` / `browser_activate_tab`。
 
 ## 许可证
 

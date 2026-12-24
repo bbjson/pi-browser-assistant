@@ -296,6 +296,11 @@
       return;
     }
 
+    if (rec.type === 'browser_request') {
+      handleBrowserRequest(rec);
+      return;
+    }
+
     if (rec.type === 'bridge_hello') {
       bridgeInfo = rec;
       setConnState('online', `在线 · ${basename(rec.cwd)} · ${rec.version}`);
@@ -1305,6 +1310,374 @@
   settingsOverlay.addEventListener('click', (e) => {
     if (e.target === settingsOverlay) closeSettings();
   });
+
+  // -------------------------------------------------------------------------
+  // 浏览器接管：pi 通过 bridge 发来 browser_request，在这里用 chrome API 执行
+  // -------------------------------------------------------------------------
+  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+  function isRestrictedUrl(url) {
+    if (!url) return true;
+    return (
+      /^(chrome|chrome-extension|edge|about|devtools|view-source|chrome-search):/i.test(url) ||
+      /^https:\/\/chromewebstore\.google\.com/i.test(url) ||
+      /^https:\/\/chrome\.google\.com\/webstore/i.test(url)
+    );
+  }
+
+  function normalizeBrowserUrl(raw) {
+    let u = String(raw || '').trim();
+    if (!u) throw new Error('URL 为空');
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
+      if (!/\s/.test(u) && /^[\w.-]+\.[a-z]{2,}(\/|$|\?|#)/i.test(u)) u = 'https://' + u;
+      else u = 'https://www.google.com/search?q=' + encodeURIComponent(u);
+    }
+    let parsed;
+    try { parsed = new URL(u); } catch { throw new Error('无法解析 URL: ' + raw); }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('只允许打开 http/https 地址');
+    }
+    return parsed.toString();
+  }
+
+  async function resolveBrowserTab(tabId) {
+    if (tabId != null) return await chrome.tabs.get(Number(tabId));
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab) throw new Error('没有活动的标签页');
+    return tab;
+  }
+
+  async function waitTabComplete(tabId, timeoutMs = 15000) {
+    const first = await chrome.tabs.get(tabId).catch(() => null);
+    if (first && first.status === 'complete') return first;
+    return await new Promise((resolve) => {
+      let done = false;
+      const finish = async () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { chrome.tabs.onUpdated.removeListener(listener); } catch {}
+        const t = await chrome.tabs.get(tabId).catch(() => null);
+        resolve(t || null);
+      };
+      const listener = (id, info) => { if (id === tabId && info.status === 'complete') finish(); };
+      const timer = setTimeout(finish, timeoutMs);
+      chrome.tabs.onUpdated.addListener(listener);
+    });
+  }
+
+  async function pageExec(tabId, func, args) {
+    const tab = await chrome.tabs.get(tabId);
+    if (isRestrictedUrl(tab.url)) {
+      throw new Error(`浏览器禁止扩展操作该页面: ${tab.url || '未知地址'}`);
+    }
+    const [res] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+    return res ? res.result : undefined;
+  }
+
+  async function browserAction(action, params) {
+    params = params || {};
+    switch (action) {
+      case 'list_tabs': {
+        const tabs = await chrome.tabs.query({});
+        return tabs.map((t) => ({
+          id: t.id,
+          windowId: t.windowId,
+          active: !!t.active,
+          pinned: !!t.pinned,
+          title: t.title || '',
+          url: t.url || '',
+        }));
+      }
+
+      case 'open_tab': {
+        const url = normalizeBrowserUrl(params.url);
+        const tab = await chrome.tabs.create({ url, active: params.active !== false });
+        const done = await waitTabComplete(tab.id, 15000);
+        return {
+          tabId: tab.id,
+          title: done?.title || tab.title || '',
+          url: done?.url || url,
+          status: done?.status || 'loading',
+        };
+      }
+
+      case 'activate_tab': {
+        const tab = await chrome.tabs.update(Number(params.tabId), { active: true });
+        try { await chrome.windows.update(tab.windowId, { focused: true }); } catch {}
+        return { tabId: tab.id, title: tab.title || '', url: tab.url || '' };
+      }
+
+      case 'close_tab': {
+        await chrome.tabs.remove(Number(params.tabId));
+        return { closed: Number(params.tabId) };
+      }
+
+      case 'navigate': {
+        const tab = await resolveBrowserTab(params.tabId);
+        const url = normalizeBrowserUrl(params.url);
+        await chrome.tabs.update(tab.id, { url });
+        const done = await waitTabComplete(tab.id, 15000);
+        return {
+          tabId: tab.id,
+          title: done?.title || '',
+          url: done?.url || url,
+          status: done?.status || 'loading',
+        };
+      }
+
+      case 'read_page': {
+        const tab = await resolveBrowserTab(params.tabId);
+        const maxChars = Math.min(Math.max(Number(params.maxChars) || 8000, 500), 30000);
+        const includeLinks = params.includeLinks !== false;
+        const result = await pageExec(tab.id, (maxC, withLinks) => {
+          const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+          const bodyText = String(document.body?.innerText || '').trim();
+          const sel = String(window.getSelection ? window.getSelection() : '').trim();
+          const links = [];
+          if (withLinks) {
+            const seen = new Set();
+            for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+              const href = a.href || '';
+              if (!/^https?:/i.test(href)) continue;
+              const r = a.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              const text = clean(a.innerText || a.getAttribute('aria-label') || a.title || '').slice(0, 100);
+              if (!text) continue;
+              const key = href + '\n' + text;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              links.push({ index: links.length, text, url: href.slice(0, 400) });
+              if (links.length >= 80) break;
+            }
+          }
+          return {
+            title: document.title || '',
+            url: location.href,
+            text: bodyText.slice(0, maxC),
+            textLength: bodyText.length,
+            truncated: bodyText.length > maxC,
+            selection: sel.slice(0, 3000),
+            links,
+            scroll: {
+              y: Math.round(window.scrollY),
+              height: document.documentElement.scrollHeight,
+              viewport: window.innerHeight,
+            },
+          };
+        }, [maxChars, includeLinks]);
+        if (!result) throw new Error('读取页面失败：页面没有返回结果');
+        return result;
+      }
+
+      case 'click': {
+        const tab = await resolveBrowserTab(params.tabId);
+        const result = await pageExec(tab.id, (args) => {
+          const visible = (el) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          let el = null;
+          if (args.selector) {
+            el = document.querySelector(args.selector);
+            if (!el) return { ok: false, error: '选择器未匹配到元素: ' + args.selector };
+          } else if (args.linkIndex != null) {
+            const anchors = Array.from(document.querySelectorAll('a[href]'));
+            el = anchors[Number(args.linkIndex)] || null;
+            if (!el) return { ok: false, error: 'linkIndex 超出范围: ' + args.linkIndex };
+          } else if (args.text) {
+            const q = String(args.text).replace(/\s+/g, ' ').trim().toLowerCase();
+            const cands = Array.from(
+              document.querySelectorAll(
+                'a,button,[role="button"],input[type="submit"],input[type="button"],input[type="checkbox"],input[type="radio"],summary,label,[onclick],[contenteditable="true"],li,span,div'
+              )
+            )
+              .filter(visible)
+              .map((node) => ({
+                node,
+                t: String(
+                  node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('title') || ''
+                ).replace(/\s+/g, ' ').trim().toLowerCase(),
+              }))
+              .filter((x) => x.t);
+            let matches = cands.filter((x) => x.t === q);
+            if (!matches.length) matches = cands.filter((x) => x.t.includes(q));
+            matches.sort((a, b) => a.t.length - b.t.length);
+            if (matches.length) {
+              el = matches[0].node.closest('a,button,[role="button"],input,summary,label') || matches[0].node;
+            }
+            if (!el) return { ok: false, error: '没有找到文本包含「' + args.text + '」的可点击元素' };
+          } else {
+            return { ok: false, error: '需要提供 selector、text 或 linkIndex 之一' };
+          }
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          const info = {
+            tag: el.tagName.toLowerCase(),
+            text: String(el.innerText || el.value || el.getAttribute('aria-label') || '')
+              .replace(/\s+/g, ' ').trim().slice(0, 120),
+            href: el.href || null,
+            id: el.id || null,
+          };
+          try { el.focus({ preventScroll: true }); } catch {}
+          el.click();
+          return { ok: true, clicked: info };
+        }, [{
+          selector: params.selector || null,
+          text: params.text || null,
+          linkIndex: params.linkIndex ?? null,
+        }]);
+        if (!result) throw new Error('点击脚本没有返回结果');
+        if (!result.ok) throw new Error(result.error || '点击失败');
+        return { clicked: result.clicked };
+      }
+
+      case 'fill': {
+        const tab = await resolveBrowserTab(params.tabId);
+        const result = await pageExec(tab.id, (args) => {
+          const visible = (el) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          };
+          const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+          const candidates = Array.from(
+            document.querySelectorAll(
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]),textarea,[contenteditable="true"],[contenteditable=""]'
+            )
+          ).filter(visible);
+          let el = args.selector ? document.querySelector(args.selector) : null;
+          if (!el && (args.placeholder || args.label)) {
+            const q = clean(args.placeholder || args.label).toLowerCase();
+            const scored = candidates
+              .map((node) => {
+                const ph = clean(node.getAttribute('placeholder')).toLowerCase();
+                const aria = clean(node.getAttribute('aria-label')).toLowerCase();
+                const name = clean(node.getAttribute('name')).toLowerCase();
+                const id = clean(node.id).toLowerCase();
+                let labelText = '';
+                try {
+                  if (node.id) {
+                    const l = document.querySelector('label[for="' + CSS.escape(node.id) + '"]');
+                    if (l) labelText = clean(l.innerText).toLowerCase();
+                  }
+                  if (!labelText) {
+                    const l = node.closest('label');
+                    if (l) labelText = clean(l.innerText).toLowerCase();
+                  }
+                } catch {}
+                const hay = [ph, aria, name, id, labelText].join(' ');
+                let score = 0;
+                if (ph === q || aria === q || labelText === q || id === q || name === q) score = 3;
+                else if (hay.includes(q)) score = 2;
+                return { node, score };
+              })
+              .filter((x) => x.score > 0)
+              .sort((a, b) => b.score - a.score);
+            el = scored[0]?.node || null;
+          }
+          if (!el && !args.selector && !args.placeholder && !args.label) el = candidates[0] || null;
+          if (!el) return { ok: false, error: '没有找到匹配的输入框' };
+          const value = String(args.value ?? '');
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          try { el.focus({ preventScroll: true }); } catch {}
+          if (el.isContentEditable) {
+            el.textContent = value;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+          } else {
+            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(el, value); else el.value = value;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const info = {
+            tag: el.tagName.toLowerCase(),
+            type: el.getAttribute('type') || null,
+            placeholder: el.getAttribute('placeholder') || null,
+            name: el.getAttribute('name') || null,
+          };
+          if (args.submit) {
+            setTimeout(() => {
+              try {
+                const form = el.form || el.closest('form');
+                if (form && typeof form.requestSubmit === 'function') form.requestSubmit();
+                else if (form) form.submit();
+                else {
+                  for (const type of ['keydown', 'keypress', 'keyup']) {
+                    el.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                  }
+                }
+              } catch {}
+            }, 30);
+          }
+          return { ok: true, filled: info, submitted: !!args.submit };
+        }, [{
+          selector: params.selector || null,
+          placeholder: params.placeholder || null,
+          label: params.label || null,
+          value: params.value ?? '',
+          submit: !!params.submit,
+        }]);
+        if (!result) throw new Error('输入脚本没有返回结果');
+        if (!result.ok) throw new Error(result.error || '输入失败');
+        if (result.submitted) await sleep(400);
+        return { filled: result.filled, submitted: result.submitted };
+      }
+
+      case 'scroll': {
+        const tab = await resolveBrowserTab(params.tabId);
+        const direction = ['down', 'up', 'top', 'bottom'].includes(params.direction) ? params.direction : 'down';
+        const result = await pageExec(tab.id, (dir, amount) => {
+          const h = window.innerHeight;
+          if (dir === 'top') window.scrollTo(0, 0);
+          else if (dir === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight);
+          else {
+            const delta = Math.round(Number(amount) > 0 ? Number(amount) : h * 0.8);
+            window.scrollBy(0, dir === 'up' ? -delta : delta);
+          }
+          return {
+            y: Math.round(window.scrollY),
+            height: document.documentElement.scrollHeight,
+            viewport: h,
+          };
+        }, [direction, params.amount || null]);
+        if (!result) throw new Error('滚动失败：页面没有返回结果');
+        return result;
+      }
+
+      case 'screenshot': {
+        let tab = await resolveBrowserTab(params.tabId);
+        if (!tab.active) {
+          tab = await chrome.tabs.update(tab.id, { active: true });
+          try { await chrome.windows.update(tab.windowId, { focused: true }); } catch {}
+          await sleep(250);
+        }
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+        const data = String(dataUrl || '').split(',')[1] || '';
+        if (!data) throw new Error('截图失败：没有拿到图像数据');
+        return {
+          tabId: tab.id,
+          title: tab.title || '',
+          url: tab.url || '',
+          mimeType: 'image/png',
+          data,
+        };
+      }
+
+      default:
+        throw new Error('未知浏览器操作: ' + action);
+    }
+  }
+
+  async function handleBrowserRequest(req) {
+    try {
+      const result = await browserAction(req.action, req.params);
+      sendRaw({ type: 'browser_response', id: req.id, ok: true, result });
+    } catch (err) {
+      sendRaw({ type: 'browser_response', id: req.id, ok: false, error: String(err?.message || err) });
+    }
+  }
 
   // -------------------------------------------------------------------------
   // 启动
