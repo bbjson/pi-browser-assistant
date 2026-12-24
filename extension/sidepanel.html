@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>pi</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot" id="dot" title="连接状态"></span>
+      <span class="logo">π</span>
+      <div class="titles">
+        <div class="title" id="sessionTitle">pi</div>
+        <div class="sub" id="connText">连接中…</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="modelBtn" class="chip" title="点击切换模型">—</button>
+      <button id="newBtn" class="icon-btn" title="新建会话">＋</button>
+      <button id="stopBtn" class="icon-btn stop" title="停止当前运行 (Esc)" hidden>■</button>
+      <button id="settingsBtn" class="icon-btn" title="设置">⚙</button>
+    </div>
+  </header>
+
+  <main id="messages" aria-live="polite">
+    <div class="empty" id="empty">
+      <div class="empty-logo">π</div>
+      <div class="empty-title">pi 已就绪</div>
+      <div class="empty-sub">直接提问，或者点下面的「当前页」把正在看的页面交给 pi。</div>
+      <div class="empty-tips">
+        <span>/ 命令</span><span>@ 文件</span><span>右键选中文本可提问</span>
+      </div>
+    </div>
+  </main>
+
+  <div id="statusBar" class="status-bar" hidden>
+    <span class="spinner"></span>
+    <span id="statusText">思考中…</span>
+    <span id="queueText"></span>
+  </div>
+
+  <footer class="composer">
+    <div id="contextChips" class="chips"></div>
+    <div class="input-row">
+      <button id="pageBtn" class="ghost-btn" title="附带当前页面内容">当前页</button>
+      <textarea id="input" rows="1" placeholder="问 pi 任何问题…  Enter 发送，Shift+Enter 换行"></textarea>
+      <button id="sendBtn" class="send-btn" title="发送">↑</button>
+    </div>
+  </footer>
+
+  <!-- 设置面板 -->
+  <div id="settingsOverlay" class="overlay" hidden>
+    <div class="modal">
+      <div class="modal-title">设置</div>
+      <label class="field">
+        <span>Bridge 地址</span>
+        <input id="bridgeUrlInput" type="text" placeholder="ws://127.0.0.1:8787/ws" />
+      </label>
+      <label class="field">
+        <span>工作目录（留空 = 用 bridge 启动目录）</span>
+        <input id="cwdInput" type="text" placeholder="/home/you/project" />
+      </label>
+      <div class="hint" id="bridgeHint">先在终端运行：<code>node bridge/server.mjs</code></div>
+      <div class="modal-actions">
+        <button id="settingsCancel" class="ghost-btn">取消</button>
+        <button id="settingsSave" class="primary-btn">保存并重连</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 扩展 UI 对话框 -->
+  <div id="dialogOverlay" class="overlay" hidden>
+    <div class="modal">
+      <div class="modal-title" id="dialogTitle"></div>
+      <div class="dialog-message" id="dialogMessage"></div>
+      <div id="dialogOptions" class="dialog-options"></div>
+      <input id="dialogInput" type="text" class="dialog-input" hidden />
+      <div class="modal-actions" id="dialogActions"></div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+
+  <script src="markdown.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

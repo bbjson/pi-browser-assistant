@@ -1,0 +1,512 @@
+#!/usr/bin/env node
+/**
+ * pi browser bridge
+ * -----------------
+ * 本机 WebSocket 桥：浏览器扩展连上来，桥为每个工作目录拉起一个
+ * `pi --mode rpc` 子进程，把浏览器发来的 JSON 命令写进 stdin，
+ * 把 pi stdout 的 JSONL 记录原样广播回浏览器。
+ *
+ * 不依赖任何第三方包（自带最小 RFC6455 WebSocket 实现）。
+ *
+ * 用法:
+ *   node server.mjs [--port 8787] [--host 127.0.0.1] [--cwd /path] [--pi /path/to/pi] [--idle 30]
+ */
+
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+
+const VERSION = '0.1.0';
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--port') out.port = argv[++i];
+    else if (a === '--host') out.host = argv[++i];
+    else if (a === '--cwd') out.cwd = argv[++i];
+    else if (a === '--pi') out.pi = argv[++i];
+    else if (a === '--idle') out.idle = argv[++i];
+    else if (a === '--help' || a === '-h') out.help = true;
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+if (args.help) {
+  console.log(`pi browser bridge ${VERSION}
+
+用法: node server.mjs [options]
+  --port <n>    监听端口 (默认 8787，也可用 PI_BRIDGE_PORT)
+  --host <ip>   监听地址 (默认 127.0.0.1，只监听本机)
+  --cwd <dir>   默认工作目录 (默认当前目录，也可用 PI_BRIDGE_CWD)
+  --pi <path>   pi 可执行文件路径 (默认自动查找，也可用 PI_BIN)
+  --idle <min>  没有客户端连接后保留 pi 进程的分钟数 (默认 30)
+`);
+  process.exit(0);
+}
+
+const PORT = Number(args.port ?? process.env.PI_BRIDGE_PORT ?? 8787);
+const HOST = args.host ?? process.env.PI_BRIDGE_HOST ?? '127.0.0.1';
+const DEFAULT_CWD = path.resolve(args.cwd ?? process.env.PI_BRIDGE_CWD ?? process.cwd());
+const IDLE_MS = Math.max(1, Number(args.idle ?? 30)) * 60 * 1000;
+const PI_BIN = resolvePiBin();
+
+function resolvePiBin() {
+  if (args.pi) return args.pi;
+  if (process.env.PI_BIN) return process.env.PI_BIN;
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, '.local/bin/pi'),
+    path.join(home, '.pi/agent/bin/pi'),
+  ];
+  for (const c of candidates) {
+    try { if (fs.statSync(c).isFile()) return c; } catch {}
+  }
+  // 交给 spawn 按 PATH 查找
+  return 'pi';
+}
+
+function log(...parts) {
+  console.log(new Date().toISOString().slice(11, 19), ...parts);
+}
+
+// ---------------------------------------------------------------------------
+// 最小 WebSocket 连接封装
+// ---------------------------------------------------------------------------
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeFrame(opcode, payload) {
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeUInt32BE(Math.floor(len / 0x100000000), 2);
+    header.writeUInt32BE(len >>> 0, 6);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+class WsConn {
+  constructor(socket) {
+    this.socket = socket;
+    this.alive = true;
+    this.buffer = Buffer.alloc(0);
+    this.fragments = [];
+    this.fragmentOpcode = 0;
+    this.onmessage = null;
+    this.onclose = null;
+
+    socket.setNoDelay(true);
+    socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('close', () => this._onClose());
+    socket.on('error', () => this._onClose());
+  }
+
+  send(text) {
+    if (!this.alive || this.socket.destroyed) return;
+    try {
+      this.socket.write(encodeFrame(0x1, Buffer.from(String(text), 'utf8')));
+    } catch {
+      this._onClose();
+    }
+  }
+
+  close(code = 1000) {
+    if (!this.alive || this.socket.destroyed) return;
+    this.alive = false;
+    try {
+      const payload = Buffer.alloc(2);
+      payload.writeUInt16BE(code, 0);
+      this.socket.write(encodeFrame(0x8, payload));
+      this.socket.end();
+    } catch {}
+    this.socket.destroy?.();
+  }
+
+  _onClose() {
+    if (!this.alive) return;
+    this.alive = false;
+    try { this.socket.destroy(); } catch {}
+    this.onclose?.();
+  }
+
+  _onData(chunk) {
+    if (!this.alive) return;
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    for (;;) {
+      const frame = this._readFrame();
+      if (!frame) break;
+      this.buffer = this.buffer.subarray(frame.total);
+      this._handleFrame(frame);
+      if (!this.alive) break;
+    }
+  }
+
+  _readFrame() {
+    const buf = this.buffer;
+    if (buf.length < 2) return null;
+    const b0 = buf[0];
+    const b1 = buf[1];
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let off = 2;
+    if (len === 126) {
+      if (buf.length < 4) return null;
+      len = buf.readUInt16BE(2);
+      off = 4;
+    } else if (len === 127) {
+      if (buf.length < 10) return null;
+      const hi = buf.readUInt32BE(2);
+      const lo = buf.readUInt32BE(6);
+      len = hi * 0x100000000 + lo;
+      off = 10;
+    }
+    let maskKey = null;
+    if (masked) {
+      if (buf.length < off + 4) return null;
+      maskKey = buf.subarray(off, off + 4);
+      off += 4;
+    }
+    if (len > 64 * 1024 * 1024) {
+      // 协议异常，直接断开
+      this.close(1009);
+      return null;
+    }
+    if (buf.length < off + len) return null;
+    const payload = Buffer.from(buf.subarray(off, off + len));
+    if (masked) {
+      for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
+    }
+    return { fin, opcode, payload, total: off + len };
+  }
+
+  _handleFrame(frame) {
+    const { fin, opcode, payload } = frame;
+    if (opcode === 0x9) {
+      // ping -> pong
+      try { this.socket.write(encodeFrame(0xa, payload)); } catch {}
+      return;
+    }
+    if (opcode === 0xa) return; // pong
+    if (opcode === 0x8) {
+      // close
+      this.alive = false;
+      try {
+        const p = Buffer.alloc(2);
+        p.writeUInt16BE(1000, 0);
+        this.socket.write(encodeFrame(0x8, p));
+      } catch {}
+      try { this.socket.end(); } catch {}
+      this.onclose?.();
+      return;
+    }
+    if (opcode === 0x1 || opcode === 0x2) {
+      if (fin) {
+        if (opcode === 0x1) this.onmessage?.(payload.toString('utf8'));
+        return;
+      }
+      this.fragmentOpcode = opcode;
+      this.fragments = [payload];
+      return;
+    }
+    if (opcode === 0x0) {
+      this.fragments.push(payload);
+      if (fin) {
+        const full = Buffer.concat(this.fragments);
+        this.fragments = [];
+        if (this.fragmentOpcode === 0x1) this.onmessage?.(full.toString('utf8'));
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// pi RPC 进程槽（每个工作目录一个）
+// ---------------------------------------------------------------------------
+
+const slots = new Map(); // cwd -> slot
+
+function stripParentSessionEnv(env) {
+  const out = { ...env };
+  // 如果 bridge 是从某个 pi 会话里启动的，避免把父会话 id 传给子进程
+  delete out.PI_SESSION_FILE;
+  delete out.PI_SESSION_ID;
+  delete out.PI_SESSION_DIR;
+  return out;
+}
+
+function createSlot(cwd) {
+  const proc = spawn(PI_BIN, ['--mode', 'rpc'], {
+    cwd,
+    env: stripParentSessionEnv(process.env),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const slot = {
+    cwd,
+    proc,
+    clients: new Set(),
+    buf: '',
+    stderrTail: [],
+    exited: false,
+    idleTimer: null,
+    startedAt: Date.now(),
+  };
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    slot.buf += chunk;
+    let idx;
+    while ((idx = slot.buf.indexOf('\n')) !== -1) {
+      const line = slot.buf.slice(0, idx).replace(/\r$/, '');
+      slot.buf = slot.buf.slice(idx + 1);
+      if (!line.trim()) continue;
+      broadcast(slot, line);
+    }
+  });
+
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    for (const line of chunk.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      slot.stderrTail.push(t);
+      if (slot.stderrTail.length > 40) slot.stderrTail.shift();
+      log(`[pi stderr ${cwd}]`, t.slice(0, 500));
+    }
+  });
+
+  proc.stdin.on('error', () => {});
+
+  proc.on('error', (err) => {
+    log('[spawn error]', err.message);
+    broadcast(slot, JSON.stringify({
+      type: 'bridge_error',
+      message: `无法启动 pi: ${err.message}`,
+      piBin: PI_BIN,
+    }));
+    slot.exited = true;
+    slots.delete(cwd);
+  });
+
+  proc.on('exit', (code, signal) => {
+    slot.exited = true;
+    slots.delete(cwd);
+    log(`[pi exit ${cwd}] code=${code} signal=${signal}`);
+    broadcast(slot, JSON.stringify({
+      type: 'bridge_exit',
+      code,
+      signal,
+      stderr: slot.stderrTail.slice(-10).join('\n'),
+    }));
+  });
+
+  log(`[pi start ${cwd}] pid=${proc.pid}`);
+  return slot;
+}
+
+function getSlot(cwd) {
+  const resolved = path.resolve(cwd || DEFAULT_CWD);
+  let st;
+  try {
+    st = fs.statSync(resolved);
+  } catch {
+    throw new Error(`工作目录不存在: ${resolved}`);
+  }
+  if (!st.isDirectory()) throw new Error(`工作目录不是目录: ${resolved}`);
+
+  let slot = slots.get(resolved);
+  if (slot && slot.exited) {
+    slots.delete(resolved);
+    slot = null;
+  }
+  if (!slot) {
+    slot = createSlot(resolved);
+    slots.set(resolved, slot);
+  }
+  return slot;
+}
+
+function broadcast(slot, line) {
+  for (const c of slot.clients) c.send(line);
+}
+
+function scheduleIdleKill(slot) {
+  if (slot.idleTimer) clearTimeout(slot.idleTimer);
+  slot.idleTimer = setTimeout(() => {
+    if (slot.clients.size > 0 || slot.exited) return;
+    log(`[pi idle-stop ${slot.cwd}]`);
+    try { slot.proc.stdin.end(); } catch {}
+    setTimeout(() => {
+      if (!slot.exited) {
+        try { slot.proc.kill('SIGTERM'); } catch {}
+      }
+    }, 3000).unref();
+    setTimeout(() => {
+      if (!slot.exited) {
+        try { slot.proc.kill('SIGKILL'); } catch {}
+      }
+    }, 8000).unref();
+  }, IDLE_MS);
+  slot.idleTimer.unref?.();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP + WebSocket 服务
+// ---------------------------------------------------------------------------
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname === '/health') {
+    const data = {
+      ok: true,
+      service: 'pi-browser-bridge',
+      version: VERSION,
+      defaultCwd: DEFAULT_CWD,
+      piBin: PI_BIN,
+      slots: [...slots.values()].map((s) => ({
+        cwd: s.cwd,
+        pid: s.proc.pid,
+        clients: s.clients.size,
+        exited: s.exited,
+      })),
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify(data, null, 2));
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('pi browser bridge: connect via WebSocket at /ws, health at /health\n');
+});
+
+server.on('upgrade', (req, socket) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname !== '/ws') {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const origin = req.headers.origin || '';
+  if (origin && !origin.startsWith('chrome-extension://') && !origin.startsWith('http://127.0.0.1') && !origin.startsWith('http://localhost') && origin !== 'null') {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) {
+    socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  const requestedCwd = url.searchParams.get('cwd') || '';
+  let slot;
+  try {
+    slot = getSlot(requestedCwd || DEFAULT_CWD);
+  } catch (err) {
+    socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    log('[connect rejected]', err.message);
+    return;
+  }
+
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+
+  const conn = new WsConn(socket);
+
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = null;
+  }
+  slot.clients.add(conn);
+
+  conn.send(JSON.stringify({
+    type: 'bridge_hello',
+    version: VERSION,
+    cwd: slot.cwd,
+    pid: slot.proc.pid,
+    bridgePid: process.pid,
+  }));
+
+  conn.onmessage = (text) => {
+    let obj;
+    try {
+      obj = JSON.parse(text);
+    } catch (err) {
+      conn.send(JSON.stringify({
+        type: 'response',
+        command: 'parse',
+        success: false,
+        error: `Failed to parse command: ${err.message}`,
+      }));
+      return;
+    }
+    try {
+      slot.proc.stdin.write(JSON.stringify(obj) + '\n');
+    } catch (err) {
+      conn.send(JSON.stringify({
+        id: obj.id,
+        type: 'response',
+        command: obj.type || 'unknown',
+        success: false,
+        error: `写入 pi 失败: ${err.message}`,
+      }));
+    }
+  };
+
+  conn.onclose = () => {
+    slot.clients.delete(conn);
+    log(`[ws close ${slot.cwd}] clients=${slot.clients.size}`);
+    if (slot.clients.size === 0) scheduleIdleKill(slot);
+  };
+
+  log(`[ws open ${slot.cwd}] clients=${slot.clients.size}`);
+});
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`端口 ${PORT} 已被占用。换一个端口: node server.mjs --port <其他端口>`);
+  } else {
+    console.error('bridge 错误:', err);
+  }
+  process.exit(1);
+});
+
+server.listen(PORT, HOST, () => {
+  log(`pi browser bridge v${VERSION} 监听 ws://${HOST}:${PORT}/ws`);
+  log(`默认工作目录: ${DEFAULT_CWD}`);
+  log(`pi: ${PI_BIN}`);
+});
+
+function shutdownAll() {
+  for (const slot of slots.values()) {
+    try { slot.proc.stdin.end(); } catch {}
+    try { slot.proc.kill('SIGTERM'); } catch {}
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+process.on('SIGINT', shutdownAll);
+process.on('SIGTERM', shutdownAll);

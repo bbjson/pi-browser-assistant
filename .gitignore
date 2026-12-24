@@ -1,0 +1,22 @@
+# 日志与临时文件
+*.log
+bridge.log
+/tmp/
+.DS_Store
+
+# 打包产物
+dist/
+*.crx
+*.pem
+*.zip
+
+# 密钥 / 凭据（绝不提交）
+*.key
+*.pem
+*.p12
+.env
+.env.*
+credentials*.json
+client_secret*.json
+token*.json
+.secrets/
