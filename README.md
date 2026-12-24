@@ -75,7 +75,7 @@ cd pi-browser-assistant
 ### 2. 加载扩展
 
 1. 打开 `chrome://extensions`，打开右上角「开发者模式」；
-2. 点「加载已解压的扩展程序」，选择克隆下来的 `extension` 目录；
+2. 点「加载已解压的扩展程序」，选择克隆下来的 `extension` 目录（或从 [Releases](https://github.com/bbjson/pi-browser-assistant/releases) 下载 `pi-browser-assistant-0.1.0.zip`，解压后选择解压出的目录）；
 3. 建议把「pi 浏览器助手」固定到工具栏。
 
 ### 3. 开始对话
@@ -125,3 +125,7 @@ cd pi-browser-assistant
 
 - `pi --mode rpc` 桥接：`get_state` / `get_messages` / `prompt` / 流式 `text_delta` / `agent_settled` / `new_session` / `abort` 全部通过（通过 Node WebSocket 客户端 + 真实 Chromium 加载扩展端到端测试）。
 - 真实 Chromium 加载本扩展：侧边栏连接、流式回复、工具调用卡片（bash `echo pi-tool-test` → 完成 0.01s）、页面抓取（标题 / URL / 选中文本）、右键待处理提示（storage.session → 上下文 chip）、新建会话、停止运行（sleep 10 被中断）均已实测截图验证。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 bbjson
