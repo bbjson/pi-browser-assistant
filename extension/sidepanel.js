@@ -208,6 +208,7 @@
       bufferedEvents = [];
       isStreaming = false;
       updateAll();
+      sendRaw({ type: 'client_hello', version: '0.2.2', features: ['browser'] });
       initPromise = initSession();
     };
 
@@ -1112,13 +1113,23 @@
     }
   }
 
+  let aborting = false;
   async function abortRun() {
-    if (!connected || !isStreaming) return;
+    if (!connected || !isStreaming || aborting) return;
+    aborting = true;
+    statusText = '正在停止…';
+    updateChrome();
+    stopBtn.disabled = true;
     try {
       await sendCommand('abort', {}, 60000);
     } catch (err) {
       // abort 会等会话空闲，慢一点正常；超时只提示
       toast(err.message, 'error');
+    } finally {
+      aborting = false;
+      stopBtn.disabled = false;
+      if (!isStreaming) { statusText = ''; }
+      updateChrome();
     }
   }
 
@@ -1267,6 +1278,17 @@
       e.preventDefault();
       sendPrompt();
     } else if (e.key === 'Escape' && isStreaming) {
+      e.preventDefault();
+      abortRun();
+    }
+  });
+
+  // 全局 Esc：焦点不在输入框时也能停止当前运行（对话框/设置面板打开时不抢）
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing || e.repeat) return;
+    if (e.target === inputEl) return;
+    if (!dialogOverlay.hidden || !settingsOverlay.hidden) return;
+    if (isStreaming) {
       e.preventDefault();
       abortRun();
     }

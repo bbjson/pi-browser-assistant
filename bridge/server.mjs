@@ -20,7 +20,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 
 function parseArgs(argv) {
   const out = {};
@@ -107,6 +107,7 @@ class WsConn {
   constructor(socket) {
     this.socket = socket;
     this.alive = true;
+    this.features = new Set();
     this.buffer = Buffer.alloc(0);
     this.fragments = [];
     this.fragmentOpcode = 0;
@@ -390,10 +391,14 @@ function connectedClients() {
   return out;
 }
 
-function requestBrowser(action, params, timeoutMs = 90000) {
-  const clients = connectedClients();
-  if (!clients.length) {
+function requestBrowser(action, params, timeoutMs = 45000) {
+  const all = connectedClients();
+  if (!all.length) {
     return Promise.reject(new Error('没有已连接的浏览器扩展：请先在 Chromium 里打开 pi 侧边栏'));
+  }
+  const clients = all.filter((c) => c.features && c.features.has('browser'));
+  if (!clients.length) {
+    return Promise.reject(new Error('浏览器扩展页面是旧版（不会处理 browser_* 工具）：请关闭侧边栏再重新打开，或到 chrome://extensions 点「pi 浏览器助手」的刷新按钮'));
   }
   if (!action || typeof action !== 'string') {
     return Promise.reject(new Error('缺少浏览器操作类型'));
@@ -584,6 +589,11 @@ server.on('upgrade', (req, socket) => {
         success: false,
         error: `Failed to parse command: ${err.message}`,
       }));
+      return;
+    }
+    if (obj.type === 'client_hello') {
+      conn.features = new Set(Array.isArray(obj.features) ? obj.features : []);
+      log(`[client_hello ${slot.cwd}] version=${obj.version || '?'} features=${[...conn.features].join(',')}`);
       return;
     }
     if (obj.type === 'browser_response') {
