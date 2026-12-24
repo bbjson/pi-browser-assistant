@@ -20,7 +20,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 
 function parseArgs(argv) {
   const out = {};
@@ -57,7 +57,6 @@ const IDLE_MS = Math.max(1, Number(args.idle ?? 30)) * 60 * 1000;
 const PI_BIN = resolvePiBin();
 const BRIDGE_URL = `http://${HOST}:${PORT}`;
 const PI_EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pi-browser-extension.ts');
-const PI_CONTINUE = process.env.PI_BRIDGE_CONTINUE !== '0';
 
 function resolvePiBin() {
   if (args.pi) return args.pi;
@@ -255,9 +254,10 @@ function stripParentSessionEnv(env) {
   return out;
 }
 
-function createSlot(cwd) {
-  const piArgs = ['--mode', 'rpc'];
-  if (PI_CONTINUE) piArgs.push('--continue'); // 重启 bridge 后尽量接上该目录最近的会话
+function createSlot(cwd, bootKey, sessionId) {
+  // 每个浏览器启动（bootKey）对应一个独立的 pi 会话：
+  // 新开浏览器 -> 新 bootKey -> 新 session；同一浏览器内关/开侧边栏或 bridge 重启 -> 同一 session-id 续上
+  const piArgs = ['--mode', 'rpc', '--session-id', sessionId];
   if (fs.existsSync(PI_EXTENSION_PATH)) piArgs.push('-e', PI_EXTENSION_PATH);
 
   const proc = spawn(PI_BIN, piArgs, {
@@ -267,7 +267,10 @@ function createSlot(cwd) {
   });
 
   const slot = {
+    key: `${cwd}\0${bootKey}`,
     cwd,
+    bootKey,
+    sessionId,
     proc,
     piArgs,
     clients: new Set(),
@@ -311,13 +314,13 @@ function createSlot(cwd) {
       piBin: PI_BIN,
     }));
     slot.exited = true;
-    slots.delete(cwd);
+    if (slots.get(slot.key) === slot) slots.delete(slot.key);
   });
 
   proc.on('exit', (code, signal) => {
     slot.exited = true;
-    slots.delete(cwd);
-    log(`[pi exit ${cwd}] code=${code} signal=${signal}`);
+    if (slots.get(slot.key) === slot) slots.delete(slot.key);
+    log(`[pi exit ${cwd}] code=${code} signal=${signal} session=${sessionId}`);
     broadcast(slot, JSON.stringify({
       type: 'bridge_exit',
       code,
@@ -326,11 +329,23 @@ function createSlot(cwd) {
     }));
   });
 
-  log(`[pi start ${cwd}] pid=${proc.pid} args=${piArgs.join(' ')}`);
+  log(`[pi start ${cwd}] pid=${proc.pid} session=${sessionId} args=${piArgs.join(' ')}`);
   return slot;
 }
 
-function getSlot(cwd) {
+function stopSlot(slot, reason) {
+  if (!slot || slot.exited) return;
+  slot.exited = true;
+  if (slot.idleTimer) clearTimeout(slot.idleTimer);
+  if (slots.get(slot.key) === slot) slots.delete(slot.key);
+  log(`[pi stop ${slot.cwd}] session=${slot.sessionId} reason=${reason}`);
+  try { slot.proc.stdin.end(); } catch {}
+  const proc = slot.proc;
+  setTimeout(() => { try { if (proc.exitCode === null) proc.kill('SIGTERM'); } catch {} }, 1500).unref();
+  setTimeout(() => { try { if (proc.exitCode === null) proc.kill('SIGKILL'); } catch {} }, 5000).unref();
+}
+
+function getSlot(cwd, bootKey) {
   const resolved = path.resolve(cwd || DEFAULT_CWD);
   let st;
   try {
@@ -340,14 +355,20 @@ function getSlot(cwd) {
   }
   if (!st.isDirectory()) throw new Error(`工作目录不是目录: ${resolved}`);
 
-  let slot = slots.get(resolved);
+  const key = `${resolved}\0${bootKey}`;
+  const sessionId = `pi-browser-${bootKey}`;
+  let slot = slots.get(key);
   if (slot && slot.exited) {
-    slots.delete(resolved);
+    slots.delete(key);
     slot = null;
   }
   if (!slot) {
-    slot = createSlot(resolved);
-    slots.set(resolved, slot);
+    // 同一工作目录下，其它 bootKey 的进程来自上一次浏览器启动，直接停掉
+    for (const [k, old] of [...slots.entries()]) {
+      if (k !== key && old.cwd === resolved) stopSlot(old, `new browser boot ${bootKey}`);
+    }
+    slot = createSlot(resolved, bootKey, sessionId);
+    slots.set(key, slot);
   }
   return slot;
 }
@@ -463,6 +484,8 @@ const server = http.createServer((req, res) => {
       slots: [...slots.values()].map((s) => ({
         cwd: s.cwd,
         pid: s.proc.pid,
+        sessionId: s.sessionId,
+        boot: s.bootKey,
         clients: s.clients.size,
         exited: s.exited,
       })),
@@ -513,9 +536,11 @@ server.on('upgrade', (req, socket) => {
   }
 
   const requestedCwd = url.searchParams.get('cwd') || '';
+  const rawBoot = url.searchParams.get('boot') || '';
+  const bootKey = rawBoot.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || ('adhoc-' + crypto.randomBytes(6).toString('hex'));
   let slot;
   try {
-    slot = getSlot(requestedCwd || DEFAULT_CWD);
+    slot = getSlot(requestedCwd || DEFAULT_CWD, bootKey);
   } catch (err) {
     socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     socket.destroy();
@@ -543,6 +568,7 @@ server.on('upgrade', (req, socket) => {
     type: 'bridge_hello',
     version: VERSION,
     cwd: slot.cwd,
+    sessionId: slot.sessionId,
     pid: slot.proc.pid,
     bridgePid: process.pid,
   }));

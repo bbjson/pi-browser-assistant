@@ -49,6 +49,7 @@
   // -------------------------------------------------------------------------
   const DEFAULT_CONFIG = { bridgeUrl: 'ws://127.0.0.1:8787/ws', cwd: '' };
   let config = { ...DEFAULT_CONFIG };
+  let browserBootId = '';
 
   let ws = null;
   let connected = false;
@@ -129,6 +130,22 @@
     }
   }
 
+  // 每次启动浏览器生成一个新的 bootId（chrome.storage.session 在浏览器重启后清空），
+  // 传给 bridge 用来区分「新开浏览器 = 新 pi 会话」与「同一浏览器内重开侧边栏 = 原会话」。
+  async function getBrowserBootId() {
+    try {
+      const stored = await chrome.storage.session.get('browserBootId');
+      if (stored && stored.browserBootId) return stored.browserBootId;
+      const id = (crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : (String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10));
+      await chrome.storage.session.set({ browserBootId: id });
+      return id;
+    } catch {
+      return 'adhoc-' + Date.now();
+    }
+  }
+
   function normalizeBridgeUrl(raw) {
     let u = (raw || DEFAULT_CONFIG.bridgeUrl).trim();
     if (!/^wss?:\/\//i.test(u)) u = 'ws://' + u;
@@ -161,6 +178,7 @@
       return;
     }
     if (config.cwd.trim()) base.searchParams.set('cwd', config.cwd.trim());
+    if (browserBootId) base.searchParams.set('boot', browserBootId);
 
     connecting = true;
     connected = false;
@@ -1698,6 +1716,7 @@
 
   (async function start() {
     await loadConfig();
+    browserBootId = await getBrowserBootId();
     renderChips();
     updateAll();
     await pollPendingPrompt();

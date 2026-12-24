@@ -26,7 +26,7 @@
 - **会话控制**：新建会话、停止当前运行（Esc / ■）、点击模型名切换模型（cycle_model）、显示 token 用量、自动重连。
 - **浏览器接管（pi 控制 Chromium）**：pi 可以直接调用工具操作真实浏览器（见下文「浏览器接管」）。
 - **扩展 UI 协议**：支持 pi 扩展发出的 `confirm` / `select` / `input` 对话框和 `notify` 通知。
-- **会话持久化**：沿用 pi 默认的 session 存储（`~/.pi/agent/sessions/...`），关掉侧边栏进程仍在（默认 30 分钟无连接才回收），重开自动恢复历史。
+- **会话规则**：**每次启动浏览器都是全新的 pi 会话**。扩展在 `chrome.storage.session` 里存一个浏览器启动级 `bootId`（浏览器退出即清空），bridge 用 `--session-id pi-browser-<bootId>` 启动 pi：同一浏览器会话内关掉/重开侧边栏、甚至重启 bridge，都会续上当前会话；新开浏览器 → 新 bootId → 全新 session（旧会话文件仍留在 `~/.pi/agent/sessions/` 里，但不会自动加载）。侧边栏关闭后 pi 进程默认保留 30 分钟再回收。
 
 ## 目录结构
 
@@ -144,7 +144,8 @@ bridge 启动 pi 时会自动用 `-e bridge/pi-browser-extension.ts` 加载一�
 | 「工作目录不存在」 | 检查扩展设置里的工作目录，或 bridge `--cwd` 指向的路径 |
 | 提示无法启动 pi | 在终端 `which pi`；或 `./bridge/start.sh --pi /path/to/pi` |
 | 网页正文抓不到 | 确认扩展有权限访问该页面（`chrome://`、`chrome-extension://`、扩展商店等受限页面浏览器禁止注入）；`file://` 页面需在扩展详情里额外打开「允许访问文件网址」 |
-| 侧边栏关掉后重开没有历史 | 等 1~2 秒，侧边栏会发 `get_messages` 恢复；若 pi 进程已因 `--idle` 回收，会话仍可通过 pi 的 session 文件续上（当前实现新进程会开新会话，可在侧边栏里继续旧会话文件需手动 `pi --session`） |
+| 侧边栏关掉后重开没有历史 | 等 1~2 秒，侧边栏会发 `get_messages` 恢复（同一浏览器会话内）；如果重启过浏览器则按设计是全新会话，不会恢复上一次的内容 |
+| 想保留某次浏览器会话 | 在侧边栏里把需要的内容复制/导出；会话文件在 `~/.pi/agent/sessions/--<cwd>--/` 下，可用 `pi --session <文件或ID>` 手动打开 |
 | pi 进程异常退出 | 侧边栏会 toast 显示退出码与最后几行 stderr；修好后重新连接即可（自动重连） |
 
 ## 已验证（实测）
